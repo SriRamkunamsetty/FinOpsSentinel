@@ -170,10 +170,10 @@ The FinOpsSentinel roadmap
 ---
 
 ## 🎪 Multi-Cloud Extensibility
-While native Azure SDK support is active, FinOpsSentinel is built with extensible tool schemas:
+Native Azure SDK support is active. AWS and GCP support remains planned and is not exposed as a production tool until real provider clients and tests are available:
 - Azure: Managed Disks & Public IP scanning/remediation (Active SDK).
-- AWS: Elastic Block Store (scan_aws_unattached_ebs) schema endpoints.
-- GCP: Compute Engine Persistent Disk (scan_gcp_idle_disks) schema endpoints.
+- AWS: Elastic Block Store scanning (Planned).
+- GCP: Compute Engine Persistent Disk scanning (Planned).
 
 ---
 
