@@ -139,28 +139,80 @@ class ToolRegistry:
         self.dry_run = dry_run
         self.scanner = AzureResourceScanner(subscription_id=subscription_id)
         self.remediator = AzureRemediator(subscription_id=subscription_id, dry_run=dry_run)
+        self.scan_findings: dict[tuple[str, str, str], dict] = {}
+
+    @staticmethod
+    def _resource_type_alias(resource_type: str) -> str:
+        return {
+            "Unattached Managed Disk": "disk",
+            "Unassigned Public IP": "public_ip",
+        }.get(resource_type, resource_type)
+
+    def _remember_findings(self, findings: list[dict]) -> list[dict]:
+        for finding in findings:
+            group = str(finding.get("resource_group") or "").casefold()
+            name = str(finding.get("name") or "").casefold()
+            resource_type = self._resource_type_alias(str(finding.get("type") or "")).casefold()
+            if group and name and resource_type:
+                self.scan_findings[(group, name, resource_type)] = finding
+        return findings
+
+    def _verified_finding(self, resource_group: str, resource_name: str, resource_type: str) -> dict | None:
+        key = (str(resource_group or "").casefold(), str(resource_name or "").casefold(), resource_type.casefold())
+        finding = self.scan_findings.get(key)
+        if not finding:
+            return None
+        if not self.scanner.verify_unattached(resource_group, resource_name, resource_type):
+            return None
+        return finding
 
     def execute_tool(self, tool_name: str, arguments: dict) -> dict:
         """Dispatches execution to the corresponding cloud handler."""
         # Azure Tools
         if tool_name == "scan_orphaned_disks":
-            return self.scanner.scan_unattached_disks()
+            return self._remember_findings(
+                self.scanner.scan_unattached_disks(arguments.get("resource_group"))
+            )
         elif tool_name == "scan_unassigned_public_ips":
-            return self.scanner.scan_unassigned_public_ips()
+            return self._remember_findings(
+                self.scanner.scan_unassigned_public_ips(arguments.get("resource_group"))
+            )
         elif tool_name == "tag_azure_resource":
-            success = self.remediator.tag_resource(arguments.get("resource_id"), arguments.get("tags", {}))
-            return {"status": "success" if success else "error"}
+            resource_id = arguments.get("resource_id")
+            tags = arguments.get("tags")
+            if not isinstance(resource_id, str) or not resource_id or not isinstance(tags, dict) or not tags:
+                return {"status": "error", "message": "resource_id and non-empty tags are required"}
+            success = self.remediator.tag_resource(resource_id, tags)
+            return {
+                "status": "success" if success else "error",
+                "dry_run": self.dry_run,
+            }
         elif tool_name == "delete_azure_resource":
             res_group = arguments.get("resource_group")
             res_name = arguments.get("resource_name")
             res_type = arguments.get("resource_type")
+            if res_type not in {"disk", "public_ip"}:
+                return {"status": "error", "message": f"Unknown resource type: {res_type}"}
+            if not all(isinstance(value, str) and value for value in (res_group, res_name)):
+                return {"status": "error", "message": "resource_group and resource_name are required"}
+            try:
+                finding = self._verified_finding(res_group, res_name, res_type)
+            except Exception as exc:
+                return {"status": "error", "message": f"Unable to verify deletion target: {exc}"}
+            if finding is None:
+                return {
+                    "status": "blocked",
+                    "message": "Deletion target is not a currently verified orphan from a prior scan",
+                }
             if res_type == "disk":
                 success = self.remediator.delete_unattached_disk(res_group, res_name)
-            elif res_type == "public_ip":
-                success = self.remediator.delete_unassigned_public_ip(res_group, res_name)
             else:
-                return {"status": "error", "message": f"Unknown resource type: {res_type}"}
-            return {"status": "success" if success else "error"}
+                success = self.remediator.delete_unassigned_public_ip(res_group, res_name)
+            return {
+                "status": "success" if success else "error",
+                "dry_run": self.dry_run,
+                "estimated_monthly_cost_usd": finding.get("estimated_monthly_cost_usd", 0.0),
+            }
         
         # Multi-Cloud Mock Endpoints (Extensible for AWS / GCP SDKs)
         elif tool_name == "scan_aws_unattached_ebs":
