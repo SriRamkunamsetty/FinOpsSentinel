@@ -122,8 +122,7 @@ MULTI_CLOUD_SCHEMAS = [
     }
 ]
 
-# Combine with existing Azure tool schemas
-TOOL_SCHEMAS.extend(MULTI_CLOUD_SCHEMAS)
+# Multi-cloud schemas remain documented scaffolding until real provider clients exist.
 
 
 # ---------------------------------------------------------------------------
@@ -162,27 +161,6 @@ class ToolRegistry:
                 return {"status": "error", "message": f"Unknown resource type: {res_type}"}
             return {"status": "success" if success else "error"}
         
-        # Multi-Cloud Mock Endpoints (Extensible for AWS / GCP SDKs)
-        elif tool_name == "scan_aws_unattached_ebs":
-            region = arguments.get("region", "us-east-1")
-            return {
-                "status": "success",
-                "provider": "AWS",
-                "region": region,
-                "unattached_volumes": [
-                    {"volume_id": "vol-0a1b2c3d4e5f6g7h8", "size_gb": 100, "type": "gp3", "est_monthly_cost_usd": 8.00}
-                ]
-            }
-        elif tool_name == "scan_gcp_idle_disks":
-            project = arguments.get("project_id", "default-project")
-            return {
-                "status": "success",
-                "provider": "GCP",
-                "project_id": project,
-                "idle_disks": [
-                    {"disk_name": "gcp-idle-disk-01", "size_gb": 50, "type": "pd-standard", "est_monthly_cost_usd": 2.00}
-                ]
-            }
         else:
             return {"status": "error", "message": f"Tool '{tool_name}' not implemented in registry."}
 
