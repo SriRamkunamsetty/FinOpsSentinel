@@ -28,6 +28,27 @@ BANNER = """
 ====================================================================
 """
 
+MAX_HISTORY_MESSAGES = 100
+
+
+def parse_tool_arguments(raw_arguments):
+    """Parse and validate the JSON object returned by the model."""
+    if isinstance(raw_arguments, str):
+        raw_arguments = json.loads(raw_arguments)
+    if not isinstance(raw_arguments, dict):
+        raise ValueError("tool arguments must be a JSON object")
+    return raw_arguments
+
+
+def trim_message_history(messages):
+    """Bound conversation growth while preserving the system message."""
+    if len(messages) <= MAX_HISTORY_MESSAGES:
+        return messages
+    system_message = messages[0] if messages and messages[0].get("role") == "system" else None
+    recent_messages = messages[-(MAX_HISTORY_MESSAGES - (1 if system_message else 0)) :]
+    return ([system_message] if system_message else []) + recent_messages
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="FinOpsSentinel: Autonomous Multi-Cloud AI Agent for FinOps & Governance",
@@ -73,7 +94,14 @@ def main():
             messages.append({"role": "user", "content": user_input})
 
             while True:
-                response_message = auditor.run_agent_step(messages)
+                messages = trim_message_history(messages)
+                try:
+                    response_message = auditor.run_agent_step(messages)
+                except Exception as exc:
+                    result = {"status": "error", "message": f"Agent request failed: {exc}"}
+                    reporter.log_action("agent_step", {}, result, status="FAILED")
+                    print(f"\n❌ Agent request failed: {exc}\n")
+                    break
 
                 msg_dict = {"role": "assistant"}
                 if response_message.content:
@@ -85,34 +113,42 @@ def main():
                             "type": tc.type,
                             "function": {
                                 "name": tc.function.name,
-                                "arguments": tc.function.arguments
-                            }
-                        } for tc in response_message.tool_calls
+                                "arguments": tc.function.arguments,
+                            },
+                        }
+                        for tc in response_message.tool_calls
                     ]
-                
                 messages.append(msg_dict)
 
                 if response_message.tool_calls:
                     for tool_call in response_message.tool_calls:
-                        func_name = tool_call.function.name
-                        call_args = json.loads(tool_call.function.arguments)
+                        func_name = getattr(tool_call.function, "name", "unknown")
+                        try:
+                            call_args = parse_tool_arguments(tool_call.function.arguments)
+                            is_allowed, status_msg = guardrail.validate_and_intercept(func_name, call_args)
+                            if not is_allowed:
+                                result = {"status": "blocked", "reason": status_msg}
+                                action_status = "BLOCKED"
+                            else:
+                                result = registry.execute_tool(func_name, call_args)
+                                action_status = "EXECUTED" if result.get("status") == "success" else "FAILED"
+                        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                            call_args = {}
+                            result = {"status": "error", "message": f"Invalid tool call: {exc}"}
+                            action_status = "FAILED"
+                        except Exception as exc:
+                            result = {"status": "error", "message": f"Tool execution failed: {exc}"}
+                            action_status = "FAILED"
 
-                        is_allowed, status_msg = guardrail.validate_and_intercept(func_name, call_args)
-
-                        if not is_allowed:
-                            result = {"status": "blocked", "reason": status_msg}
-                            reporter.log_action(func_name, call_args, result, status="BLOCKED")
-                        else:
-                            result = registry.execute_tool(func_name, call_args)
-                            reporter.log_action(func_name, call_args, result, status="EXECUTED")
-
-                        messages.append({
-                            "role": "tool",
-                            "tool_call_id": tool_call.id,
-                            "name": func_name,
-                            "content": json.dumps(result)
-                        })
-                    
+                        reporter.log_action(func_name, call_args, result, status=action_status)
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tool_call.id,
+                                "name": func_name,
+                                "content": json.dumps(result),
+                            }
+                        )
                     continue
 
                 print(f"\n🤖 Agent > {response_message.content}\n")
