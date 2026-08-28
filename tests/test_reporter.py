@@ -1,90 +1,89 @@
-import unittest
-import os
 import json
-import shutil
+import os
+import tempfile
+import unittest
 from pathlib import Path
+from unittest.mock import patch
+
 from myModule.reporter import FinOpsReporter
 
-class ReporterStateFlushTest(unittest.TestCase):
+
+class ReporterTestCase(unittest.TestCase):
     def setUp(self):
-        # Create a temp output directory
-        self.output_dir = "temp_reports"
-        self.reporter = FinOpsReporter(output_dir=self.output_dir)
-        
-        # Write a mock initial finops_audit_report.json at root
-        self.initial_data = {
-            "project": "FinOpsSentinel",
-            "timestamp": "2026-08-10T03:46:05.826982+00:00",
-            "dry_run": False,
-            "subscription_id": "test-sub",
-            "total_orphaned_assets": 2,
-            "findings": [
-                {
-                    "resource_name": "test-disk-to-delete",
-                    "risk_level": "LOW",
-                    "recommended_action": "TAG_FOR_DELETION",
-                    "reasoning": "Test disk",
-                    "estimated_savings_usd": 1.6,
-                    "dry_run_executed": False
-                },
-                {
-                    "resource_name": "test-disk-to-keep",
-                    "risk_level": "LOW",
-                    "recommended_action": "TAG_FOR_DELETION",
-                    "reasoning": "Test disk to keep",
-                    "estimated_savings_usd": 3.6,
-                    "dry_run_executed": False
-                }
-            ]
-        }
-        
-        # Save a backup of existing finops_audit_report.json if it exists
-        self.backup_file = Path("finops_audit_report.json.bak")
-        self.main_file = Path("finops_audit_report.json")
-        if self.main_file.exists():
-            shutil.copy(self.main_file, self.backup_file)
-            
-        with open(self.main_file, "w") as f:
-            json.dump(self.initial_data, f, indent=2)
+        self.workdir = tempfile.TemporaryDirectory()
+        self.previous_cwd = os.getcwd()
+        os.chdir(self.workdir.name)
+        self.output_dir = Path(self.workdir.name) / "reports"
+        self.reporter = FinOpsReporter(output_dir=str(self.output_dir))
 
     def tearDown(self):
-        # Cleanup temp directory
-        if os.path.exists(self.output_dir):
-            shutil.rmtree(self.output_dir)
-            
-        # Restore backup of finops_audit_report.json
-        if self.backup_file.exists():
-            shutil.copy(self.backup_file, self.main_file)
-            self.backup_file.unlink()
-        elif self.main_file.exists():
-            self.main_file.unlink()
+        os.chdir(self.previous_cwd)
+        self.workdir.cleanup()
 
-    def test_remediation_removes_resolved_resource_from_reports(self):
-        # Simulate deleting 'test-disk-to-delete'
+    @patch("myModule.azure_scanner.AzureResourceScanner")
+    def test_successful_scan_writes_versioned_unified_schema(self, scanner_class):
+        scanner_class.return_value.scan_all.return_value = [
+            {
+                "resource_id": "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/disks/disk",
+                "name": "disk",
+                "resource_group": "rg",
+                "type": "Unattached Managed Disk",
+                "estimated_monthly_cost_usd": 1.60,
+            }
+        ]
+
+        self.reporter.export_reports(subscription_id="sub", mode="DRY-RUN (SAFE)")
+
+        report = json.loads((self.output_dir / "audit_latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["schema_version"], "1.0")
+        self.assertEqual(report["scan_status"], "SUCCESS")
+        self.assertEqual(report["total_orphaned_assets"], 1)
+        self.assertEqual(report["findings"][0]["resource_id"].split("/")[-1], "disk")
+        self.assertEqual(report["actions"], [])
+
+        markdown = (self.output_dir / "report_latest.md").read_text(encoding="utf-8")
+        self.assertIn("Scan Status:** `SUCCESS`", markdown)
+        self.assertIn("| `disk` |", markdown)
+
+    @patch("myModule.azure_scanner.AzureResourceScanner")
+    def test_failed_scan_never_reports_clean_subscription(self, scanner_class):
+        scanner_class.side_effect = RuntimeError("Azure unavailable")
+
+        self.reporter.export_reports(subscription_id="sub", mode="LIVE APPLY")
+
+        report = json.loads((self.output_dir / "audit_latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["scan_status"], "FAILED")
+        self.assertIsNone(report["total_orphaned_assets"])
+        markdown = (self.output_dir / "report_latest.md").read_text(encoding="utf-8")
+        self.assertIn("Scan failed", markdown)
+        self.assertNotIn("No active orphaned assets were found", markdown)
+
+    def test_savings_are_counted_only_for_truthful_outcomes(self):
         self.reporter.log_action(
-            tool_name="delete_azure_resource",
-            args={"resource_name": "test-disk-to-delete", "resource_type": "disk", "resource_group": "rg"},
-            result={"status": "success"},
-            status="EXECUTED"
+            "delete_azure_resource",
+            {"resource_type": "disk"},
+            {"status": "error", "estimated_monthly_cost_usd": 1.60},
+            "EXECUTED",
         )
-        
-        # Export reports (scanning will fail/revert to local sandbox mock filtering)
-        self.reporter.export_reports(subscription_id="test-sub", mode="LIVE APPLY")
-        
-        # Verify the root finops_audit_report.json has only the non-deleted resource
-        with open(self.main_file, "r") as f:
-            report_data = json.load(f)
-            
-        findings = report_data.get("findings", [])
-        self.assertEqual(len(findings), 1)
-        self.assertEqual(findings[0]["resource_name"], "test-disk-to-keep")
-        
-        # Verify reports/report_latest.md exists and only contains test-disk-to-keep
-        md_file = Path(self.output_dir) / "report_latest.md"
-        self.assertTrue(md_file.exists())
-        md_content = md_file.read_text(encoding="utf-8")
-        self.assertIn("| `test-disk-to-keep` |", md_content)
-        self.assertNotIn("| `test-disk-to-delete` |", md_content)
+        self.assertEqual(self.reporter.realized_savings_usd, 0.0)
+
+        self.reporter.log_action(
+            "delete_azure_resource",
+            {"resource_type": "disk"},
+            {"status": "success", "dry_run": True, "estimated_monthly_cost_usd": 1.60},
+            "EXECUTED",
+        )
+        self.assertEqual(self.reporter.potential_savings_usd, 1.60)
+        self.assertEqual(self.reporter.realized_savings_usd, 0.0)
+
+        self.reporter.log_action(
+            "delete_azure_resource",
+            {"resource_type": "public_ip"},
+            {"status": "success", "estimated_monthly_cost_usd": 3.60},
+            "EXECUTED",
+        )
+        self.assertEqual(self.reporter.realized_savings_usd, 3.60)
+
 
 if __name__ == "__main__":
     unittest.main()
